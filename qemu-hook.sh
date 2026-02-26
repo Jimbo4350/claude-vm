@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+
+# /etc/libvirt/hooks/qemu — Libvirt hook script for QEMU VMs
+#
+# Libvirt runs this script automatically whenever a VM changes state
+# (start, stop, migrate, etc). It passes these arguments:
+#   $1 = VM name (e.g., "claude-vm")
+#   $2 = action (e.g., "started", "stopped", "prepare", etc.)
+#   $3 = sub-action
+#
+# PROBLEM THIS SOLVES:
+# Every time the VM starts, libvirt creates a new tap device (vnet3, vnet4, etc.)
+# that's supposed to be attached to the virbr0 bridge. But when Docker is also
+# installed, it interferes and the tap device doesn't get attached. This means
+# the VM has no network every time it starts, and we have to manually run
+# "brctl addif virbr0 vnetX" each time.
+#
+# FIX:
+# This hook runs after the VM starts ("started" action), finds the VM's tap
+# device, and forces it onto the virbr0 bridge.
+
+VM_NAME="$1"
+ACTION="$2"
+
+# Only act on VM start
+if [ "$ACTION" != "started" ]; then
+    exit 0
+fi
+
+# Only act on our VM (remove this check if you want it for all VMs)
+if [ "$VM_NAME" != "claude-vm" ]; then
+    exit 0
+fi
+
+BRIDGE="virbr0"
+
+# Find the tap device from the running VM's XML config
+TAP_DEV=$(virsh dumpxml "$VM_NAME" 2>/dev/null \
+    | grep -A5 "<interface" \
+    | grep "target dev" \
+    | head -1 \
+    | sed "s/.*dev='\([^']*\)'.*/\1/")
+
+if [ -z "$TAP_DEV" ]; then
+    logger "libvirt-hook: Could not find tap device for $VM_NAME"
+    exit 0
+fi
+
+# Check if already on the bridge
+if brctl show "$BRIDGE" 2>/dev/null | grep -q "$TAP_DEV"; then
+    logger "libvirt-hook: $TAP_DEV already on $BRIDGE for $VM_NAME"
+    exit 0
+fi
+
+# Attach the tap device to the bridge
+brctl addif "$BRIDGE" "$TAP_DEV"
+logger "libvirt-hook: Attached $TAP_DEV to $BRIDGE for $VM_NAME"

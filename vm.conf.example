@@ -1,0 +1,23 @@
+# vm.conf — Shared configuration for all VM scripts
+# Copy this file to vm.conf and edit to match your setup.
+#
+#   cp vm.conf.example vm.conf
+
+# Name of the libvirt VM domain
+VM_NAME="claude-vm"
+
+# Your username inside the VM (created during Ubuntu install)
+VM_USER="your-username"
+
+# Static IP assigned to the VM
+VM_IP="192.168.122.100"
+
+# libvirt bridge interface on the host
+HOST_BRIDGE="virbr0"
+
+# Host's IP on the virtual network (acts as the VM's gateway)
+GATEWAY="192.168.122.1"
+HOST_IP="192.168.122.1"
+
+# DNS server for the VM
+DNS="8.8.8.8"

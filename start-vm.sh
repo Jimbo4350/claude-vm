@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# start-vm.sh — Start the Claude VM and open the display
+#
+# This script handles the quirks we've hit:
+#   1. Starts the VM (or skips if already running)
+#   2. Fixes the bridge (Docker interferes with libvirt networking)
+#   3. Waits for the graphics driver to load (avoids blank screen)
+#   4. Opens virt-viewer
+#
+# Run this from the host whenever you want to use the VM.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/vm.conf"
+
+BRIDGE="$HOST_BRIDGE"
+BOOT_WAIT=20  # seconds to wait for graphics driver to load
+
+# Kill any stale viewer windows
+killall virt-viewer 2>/dev/null || true
+killall remote-viewer 2>/dev/null || true
+
+# --- Step 0: Make sure libvirtd is responsive ---
+# libvirtd can be dead (instant failure) or hung (never returns).
+# We use timeout --kill-after to forcefully kill virsh if it hangs,
+# and check the systemd service state as a fast pre-check.
+ensure_libvirtd() {
+    # Quick check: is the service even active?
+    if ! systemctl is-active --quiet libvirtd; then
+        return 1
+    fi
+    # Responsive check: can virsh actually talk to it?
+    # --kill-after=2 sends SIGKILL if SIGTERM doesn't work after 2s
+    if ! timeout --kill-after=2 5 virsh domstate "$VM_NAME" &>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+echo -n "Checking libvirtd... "
+if ensure_libvirtd; then
+    echo "OK"
+else
+    echo "not responding — restarting libvirtd..."
+    sudo systemctl restart libvirtd
+    sleep 3
+    if ! ensure_libvirtd; then
+        echo "ERROR: libvirtd still not responding after restart."
+        exit 1
+    fi
+    echo "OK"
+fi
+
+# --- Step 1: Start the VM if it's not already running ---
+# All virsh commands get a timeout — if libvirtd hangs mid-operation,
+# we restart it and retry rather than blocking forever.
+virsh_cmd() {
+    if ! timeout --kill-after=2 15 virsh "$@" &>/dev/null; then
+        echo "virsh $1 hung — restarting libvirtd and retrying..."
+        sudo systemctl restart libvirtd
+        sleep 3
+        # Retry, but "already active" on start is fine
+        timeout --kill-after=2 15 virsh "$@" 2>/dev/null || true
+    fi
+}
+
+STATE=$(timeout --kill-after=2 5 virsh domstate "$VM_NAME" 2>/dev/null || echo "unknown")
+
+if [ "$STATE" = "running" ]; then
+    echo "VM is already running — resetting to fix display..."
+    virsh_cmd reset "$VM_NAME"
+    echo "Waiting ${BOOT_WAIT}s for VM to boot..."
+    sleep "$BOOT_WAIT"
+elif [ "$STATE" = "shut off" ] || [ "$STATE" = "unknown" ]; then
+    echo "Starting VM..."
+    virsh_cmd start "$VM_NAME"
+    echo "Waiting ${BOOT_WAIT}s for VM to boot..."
+    sleep "$BOOT_WAIT"
+else
+    echo "VM is in state: $STATE — destroying and restarting..."
+    timeout --kill-after=2 10 virsh destroy "$VM_NAME" 2>/dev/null || true
+    sleep 2
+    virsh_cmd start "$VM_NAME"
+    echo "Waiting ${BOOT_WAIT}s for VM to boot..."
+    sleep "$BOOT_WAIT"
+fi
+
+# --- Step 2: Fix the bridge (Docker interference workaround) ---
+# The libvirt hook should handle this, but just in case:
+TAP_DEV=$(virsh dumpxml "$VM_NAME" 2>/dev/null \
+    | grep -A5 "<interface" \
+    | grep "target dev" \
+    | head -1 \
+    | sed "s/.*dev='\([^']*\)'.*/\1/")
+
+if [ -n "$TAP_DEV" ]; then
+    if brctl show "$BRIDGE" 2>/dev/null | grep -q "$TAP_DEV"; then
+        echo "Bridge OK: $TAP_DEV on $BRIDGE"
+    else
+        echo "Fixing bridge: attaching $TAP_DEV to $BRIDGE..."
+        sudo brctl addif "$BRIDGE" "$TAP_DEV"
+    fi
+fi
+
+# --- Step 3: Open the viewer ---
+echo "Opening display..."
+virt-viewer "$VM_NAME" &
+
+# --- Step 4: Wait for SSH to come up ---
+echo -n "Waiting for SSH..."
+for i in $(seq 1 30); do
+    if ssh -o ConnectTimeout=2 -o BatchMode=yes "${VM_USER}@${VM_IP}" 'true' 2>/dev/null; then
+        echo " ready!"
+        echo ""
+        echo "=== VM is ready ==="
+        echo "  Display: virt-viewer (already open)"
+        echo "  SSH:     ssh ${VM_USER}@${VM_IP}"
+        echo "  Claude:  ssh ${VM_USER}@${VM_IP} -t claude"
+        exit 0
+    fi
+    echo -n "."
+    sleep 2
+done
+
+echo ""
+echo "SSH not available yet, but the display should be working."
+echo "You can connect later with: ssh ${VM_USER}@${VM_IP}"
