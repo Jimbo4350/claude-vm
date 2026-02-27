@@ -110,36 +110,101 @@ else
 fi
 
 # ── Test 6 ──────────────────────────────────────────────────────────────────
-# WHAT:  Is the iptables firewall rule currently active?
-# WHY:   This is the rule that blocks the VM from SSHing to our host
-#        (what test 2 actually verifies). This test checks that the rule
-#        exists in the firewall's rule list right now, in memory.
-# HOW:   "iptables -C" checks if a specific rule exists. Our rule says:
-#        "For any INPUT traffic from 192.168.122.0/24 (the VM network)
-#         going to port 22 (SSH), DROP it (silently ignore it)."
-echo "[6] Host iptables blocks VM->host SSH"
-if sudo iptables -C INPUT -s 192.168.122.0/24 -p tcp --dport 22 -j DROP &>/dev/null; then
-    green "iptables DROP rule is active"
+# WHAT:  Does the INPUT chain block ALL new VM→Host connections?
+# WHY:   The VM should not be able to reach any service on the host — not
+#        just SSH. Docker API (2375/2376), web servers, databases, X11, etc.
+#        are all attack vectors if exposed. We use two rules:
+#          1. ACCEPT ESTABLISHED,RELATED — allows return traffic for
+#             host-initiated connections (e.g., host SSHing into the VM)
+#          2. DROP all from 192.168.122.0/24 — blocks everything else
+# HOW:   "iptables -C" checks if each rule exists in the current chain.
+echo "[6] Host iptables blocks all VM->host connections"
+RULE6_PASS=true
+if ! sudo iptables -C INPUT -s 192.168.122.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &>/dev/null; then
+    RULE6_PASS=false
+fi
+if ! sudo iptables -C INPUT -s 192.168.122.0/24 -j DROP &>/dev/null; then
+    RULE6_PASS=false
+fi
+if $RULE6_PASS; then
+    green "INPUT chain blocks all new VM→Host connections"
 else
-    red "iptables DROP rule not found — run: sudo iptables -I INPUT -s 192.168.122.0/24 -p tcp --dport 22 -j DROP"
+    red "INPUT chain missing rules — run start-vm.sh or see README step 12"
 fi
 
 # ── Test 7 ──────────────────────────────────────────────────────────────────
-# WHAT:  Will the iptables rule survive a reboot?
+# WHAT:  Will the iptables rules survive a reboot?
 # WHY:   iptables rules live in memory by default. When you reboot, they
 #        disappear! The "iptables-persistent" package saves rules to a
 #        file (/etc/iptables/rules.v4) and reloads them at boot.
-#        Without this, you'd lose your firewall rule every time you restart.
-# HOW:   We check three things:
-#        1. Is the iptables-persistent package installed?
-#        2. Does the saved rules file exist?
-#        3. Does that file contain our specific DROP rule?
+#        Without this, you'd lose your firewall rules every time you restart.
+# HOW:   We check that:
+#        1. iptables-persistent is installed
+#        2. The saved rules file exists
+#        3. The file contains both the blanket DROP and the FORWARD rules
 echo "[7] iptables rules are persistent"
 if dpkg -l iptables-persistent &>/dev/null && [ -f /etc/iptables/rules.v4 ] && \
-    sudo grep -q "192.168.122.0/24.*dport 22.*DROP" /etc/iptables/rules.v4 2>/dev/null; then
+    sudo grep -q "192.168.122.0/24.*DROP" /etc/iptables/rules.v4 2>/dev/null && \
+    sudo grep -q "192.168.122.0/24.*10.0.0.0/8.*DROP" /etc/iptables/rules.v4 2>/dev/null; then
     green "iptables rules are saved and will persist across reboots"
 else
     red "iptables rules may not survive a reboot — run: sudo netfilter-persistent save"
+fi
+
+# ── Test 8 ──────────────────────────────────────────────────────────────────
+# WHAT:  Does the FORWARD chain block VM→LAN traffic?
+# WHY:   Without FORWARD rules, the VM's traffic is NAT-masqueraded through
+#        the host and can reach any machine on the local network — NAS,
+#        routers, printers, IoT devices, other workstations. This is a
+#        major sandbox escape vector (lateral movement / LAN pivoting).
+# HOW:   Check that FORWARD DROP rules exist for all three RFC 1918 ranges.
+echo "[8] FORWARD chain blocks VM->LAN (RFC 1918)"
+RULE8_PASS=true
+if ! sudo iptables -C FORWARD -s 192.168.122.0/24 -d 10.0.0.0/8 -j DROP &>/dev/null; then
+    RULE8_PASS=false
+fi
+if ! sudo iptables -C FORWARD -s 192.168.122.0/24 -d 172.16.0.0/12 -j DROP &>/dev/null; then
+    RULE8_PASS=false
+fi
+if ! sudo iptables -C FORWARD -s 192.168.122.0/24 -d 192.168.0.0/16 -j DROP &>/dev/null; then
+    RULE8_PASS=false
+fi
+if $RULE8_PASS; then
+    green "FORWARD chain blocks VM→LAN for all RFC 1918 ranges"
+else
+    red "FORWARD chain missing rules — run start-vm.sh or see README step 12"
+fi
+
+# ── Test 9 ──────────────────────────────────────────────────────────────────
+# WHAT:  Can the VM reach the host on a non-SSH port?
+# WHY:   This is the practical test that proves the INPUT DROP rule works
+#        beyond just SSH. Before hardening, only port 22 was blocked —
+#        the VM could reach Docker API, web servers, etc. on the host.
+# HOW:   From inside the VM, try to connect to the host on port 8080.
+#        We use curl with a short timeout. If the connection is dropped
+#        or times out, the firewall is working.
+echo "[9] VM cannot reach host on non-SSH port"
+if ssh -o BatchMode=yes "${VM_USER}@${VM_IP}" \
+    "curl -s --connect-timeout 3 -o /dev/null http://${HOST_IP}:8080" &>/dev/null; then
+    red "VM can reach host on port 8080 — INPUT DROP rule not working"
+else
+    green "VM cannot reach host on non-SSH port (port 8080 blocked)"
+fi
+
+# ── Test 10 ─────────────────────────────────────────────────────────────────
+# WHAT:  Can the VM still reach the internet?
+# WHY:   The FORWARD rules block VM→LAN (RFC 1918) but must NOT break
+#        outbound internet access. Claude Code needs to reach Anthropic's
+#        API, and you need apt/npm/pip to work. This confirms the FORWARD
+#        rules are correctly scoped to private ranges only.
+# HOW:   Same as test 5 — reach a public IP. This test exists separately
+#        to confirm the FORWARD rules didn't break anything.
+echo "[10] VM internet still works after FORWARD rules"
+if ssh -o BatchMode=yes "${VM_USER}@${VM_IP}" \
+    'curl -s --connect-timeout 10 -o /dev/null -w "%{http_code}" https://google.com' 2>/dev/null | grep -q "^[2-4]"; then
+    green "VM can still reach the internet (FORWARD rules correctly scoped)"
+else
+    red "VM cannot reach the internet — FORWARD rules may be too broad"
 fi
 
 echo ""

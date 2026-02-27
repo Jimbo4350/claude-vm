@@ -53,7 +53,8 @@ The VM runs Ubuntu 24.04 Desktop inside QEMU/KVM with NAT networking. The host c
 │                                         │
 │  virbr0 bridge (192.168.122.1)          │
 │       │                                 │
-│       │  iptables blocks VM→Host SSH    │
+│       │  iptables: VM→Host blocked      │
+│       │  iptables: VM→LAN blocked       │
 │       │                                 │
 │  ┌────┴──────────────────────────────┐  │
 │  │  VM (Ubuntu 24.04)                │  │
@@ -299,10 +300,29 @@ Verify (inside VM): `free -h`
 
 ### 12. Set up host firewall
 
-Block the VM from SSHing back to the host:
+Block the VM from reaching the host and LAN. The `start-vm.sh` script and `qemu-hook.sh` apply these rules automatically on every VM start, but you should also install them persistently so they survive reboots.
 
+**INPUT rules** — block all new VM→Host connections, allow return traffic for host-initiated SSH:
 ```bash
-sudo iptables -I INPUT -s 192.168.122.0/24 -p tcp --dport 22 -j DROP
+# Allow return packets for connections the HOST initiated (e.g., SSH into the VM)
+sudo iptables -I INPUT -s 192.168.122.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+# Block all NEW connections from VM to host (any port — SSH, Docker API, web servers, etc.)
+sudo iptables -I INPUT -s 192.168.122.0/24 -j DROP
+```
+
+The order matters: the ESTABLISHED,RELATED rule must come before the DROP rule. When you SSH from host→VM, the return packets are ESTABLISHED and get accepted. But if the VM tries to initiate a new connection to any host port, it hits the DROP.
+
+**FORWARD rules** — block VM→LAN (prevent lateral movement to other machines on your network):
+```bash
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 10.0.0.0/8 -j DROP
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 172.16.0.0/12 -j DROP
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 192.168.0.0/16 -j DROP
+```
+
+These block all RFC 1918 private address ranges. The VM can still reach the public internet (Anthropic API, apt repos, npm, etc.) but cannot reach your NAS, router, printers, or other workstations.
+
+**Persist across reboots:**
+```bash
 sudo apt install -y iptables-persistent
 sudo netfilter-persistent save
 ```
@@ -313,7 +333,7 @@ sudo netfilter-persistent save
 ./test-vm-security.sh
 ```
 
-All 7 tests should pass.
+All 10 tests should pass.
 
 ### 14. Set up dual display
 
@@ -477,9 +497,14 @@ virsh list --all
 ```
 
 ### iptables rules lost after reboot
-**Cause:** iptables rules are stored in memory by default and do not persist across reboots. The `iptables-persistent` package saves and restores them.
+**Cause:** iptables rules are stored in memory by default and do not persist across reboots. The `iptables-persistent` package saves and restores them. Note: `start-vm.sh` and `qemu-hook.sh` re-apply rules on every VM start, but persistence ensures they're active even before the VM starts.
 **Solution:**
 ```bash
-sudo iptables -I INPUT -s 192.168.122.0/24 -p tcp --dport 22 -j DROP
+# Re-apply all rules (or just run start-vm.sh)
+sudo iptables -I INPUT -s 192.168.122.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -I INPUT -s 192.168.122.0/24 -j DROP
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 10.0.0.0/8 -j DROP
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 172.16.0.0/12 -j DROP
+sudo iptables -I FORWARD -s 192.168.122.0/24 -d 192.168.0.0/16 -j DROP
 sudo netfilter-persistent save
 ```
