@@ -86,6 +86,29 @@ else
     sleep "$BOOT_WAIT"
 fi
 
+# --- Step 1b: Ensure virbr0 has its IPv4 address ---
+# If virbr0 loses 192.168.122.1 (e.g., after a libvirtd restart or Docker
+# interference), the VM has no gateway and can't reach the internet — even
+# if the tap device is properly attached. Fix by restarting the default network.
+# This must run BEFORE the tap fix, since restarting the network detaches the tap.
+ensure_bridge_ip() {
+    if ip addr show "$BRIDGE" 2>/dev/null | grep -q "inet ${GATEWAY}/"; then
+        echo "Bridge IP OK: $GATEWAY on $BRIDGE"
+        return 0
+    fi
+    echo "Bridge $BRIDGE is missing $GATEWAY — restarting libvirt default network..."
+    sudo virsh net-destroy default 2>/dev/null || true
+    sudo virsh net-start default
+    sleep 2
+    if ip addr show "$BRIDGE" 2>/dev/null | grep -q "inet ${GATEWAY}/"; then
+        echo "Bridge IP restored: $GATEWAY on $BRIDGE"
+    else
+        echo "WARNING: Could not restore $GATEWAY on $BRIDGE"
+    fi
+}
+
+ensure_bridge_ip
+
 # --- Step 2: Fix the bridge (Docker interference workaround) ---
 # The libvirt hook should handle this, but just in case:
 TAP_DEV=$(virsh dumpxml "$VM_NAME" 2>/dev/null \

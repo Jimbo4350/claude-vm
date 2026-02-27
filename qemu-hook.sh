@@ -33,6 +33,15 @@ if [ "$VM_NAME" != "claude-vm" ]; then
 fi
 
 BRIDGE="virbr0"
+GATEWAY="192.168.122.1"
+
+# Ensure virbr0 has its IPv4 address — without it the VM has no gateway.
+# Since this hook runs as root, we can add the IP directly (lightweight fix
+# that avoids restarting the full network during a hook).
+if ! ip addr show "$BRIDGE" 2>/dev/null | grep -q "inet ${GATEWAY}/"; then
+    ip addr add "${GATEWAY}/24" dev "$BRIDGE" 2>/dev/null || true
+    logger "libvirt-hook: Restored $GATEWAY on $BRIDGE for $VM_NAME"
+fi
 
 # Find the tap device from the running VM's XML config
 TAP_DEV=$(virsh dumpxml "$VM_NAME" 2>/dev/null \

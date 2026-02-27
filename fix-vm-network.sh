@@ -29,6 +29,24 @@ source "$SCRIPT_DIR/vm.conf"
 
 echo "=== Part 1: Host-side bridge fix ==="
 
+# First, make sure virbr0 has its IPv4 address (192.168.122.1).
+# If it's missing, the VM has no gateway and can't route traffic — even if the
+# tap device is correctly attached. Restart the libvirt default network to fix.
+# This must run BEFORE the tap check, since restarting the network detaches the tap.
+if ip addr show "$HOST_BRIDGE" 2>/dev/null | grep -q "inet ${GATEWAY}/"; then
+    echo "Bridge IP OK: $GATEWAY on $HOST_BRIDGE"
+else
+    echo "Bridge $HOST_BRIDGE is missing $GATEWAY — restarting libvirt default network..."
+    sudo virsh net-destroy default 2>/dev/null || true
+    sudo virsh net-start default
+    sleep 2
+    if ip addr show "$HOST_BRIDGE" 2>/dev/null | grep -q "inet ${GATEWAY}/"; then
+        echo "Bridge IP restored: $GATEWAY on $HOST_BRIDGE"
+    else
+        echo "WARNING: Could not restore $GATEWAY on $HOST_BRIDGE"
+    fi
+fi
+
 # Find the VM's tap device name (e.g., vnet3) from the VM's XML config.
 # We look inside the <interface> block specifically — "target dev" also appears
 # in <disk> blocks (like vda for the virtual hard drive), so we need to filter
