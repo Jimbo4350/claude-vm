@@ -64,3 +64,22 @@ fi
 # Attach the tap device to the bridge
 brctl addif "$BRIDGE" "$TAP_DEV"
 logger "libvirt-hook: Attached $TAP_DEV to $BRIDGE for $VM_NAME"
+
+# --- Ensure firewall rules ---
+# Block ALL new connections from VM→Host and VM→LAN.
+# Allow ESTABLISHED,RELATED so host-initiated SSH into the VM still works.
+FIREWALL_RULES=(
+    "INPUT -s 192.168.122.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+    "INPUT -s 192.168.122.0/24 -j DROP"
+    "FORWARD -s 192.168.122.0/24 -d 10.0.0.0/8 -j DROP"
+    "FORWARD -s 192.168.122.0/24 -d 172.16.0.0/12 -j DROP"
+    "FORWARD -s 192.168.122.0/24 -d 192.168.0.0/16 -j DROP"
+)
+
+for (( i=${#FIREWALL_RULES[@]}-1; i>=0; i-- )); do
+    rule="${FIREWALL_RULES[$i]}"
+    if ! iptables -C $rule &>/dev/null; then
+        iptables -I $rule
+        logger "libvirt-hook: Added iptables rule: $rule"
+    fi
+done

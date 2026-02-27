@@ -6,8 +6,9 @@ set -euo pipefail
 # This script handles the quirks we've hit:
 #   1. Starts the VM (or skips if already running)
 #   2. Fixes the bridge (Docker interferes with libvirt networking)
-#   3. Waits for the graphics driver to load (avoids blank screen)
-#   4. Opens virt-viewer
+#   3. Ensures firewall rules (VM→Host and VM→LAN blocked)
+#   4. Waits for the graphics driver to load (avoids blank screen)
+#   5. Opens virt-viewer
 #
 # Run this from the host whenever you want to use the VM.
 
@@ -126,11 +127,40 @@ if [ -n "$TAP_DEV" ]; then
     fi
 fi
 
-# --- Step 3: Open the viewer ---
+# --- Step 3: Ensure firewall rules ---
+# Block ALL new connections from VM→Host (INPUT) and VM→LAN (FORWARD).
+# Allow ESTABLISHED,RELATED so host-initiated SSH into the VM still works.
+ensure_firewall() {
+    local rules=(
+        # INPUT: allow return traffic for host-initiated connections (e.g., SSH into VM)
+        "INPUT -s 192.168.122.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        # INPUT: block all new VM→Host connections (any port)
+        "INPUT -s 192.168.122.0/24 -j DROP"
+        # FORWARD: block VM→LAN (RFC 1918 private ranges)
+        "FORWARD -s 192.168.122.0/24 -d 10.0.0.0/8 -j DROP"
+        "FORWARD -s 192.168.122.0/24 -d 172.16.0.0/12 -j DROP"
+        "FORWARD -s 192.168.122.0/24 -d 192.168.0.0/16 -j DROP"
+    )
+
+    # Insert rules in reverse order so they end up in the correct order
+    # (ESTABLISHED,RELATED first, then DROP — so return traffic is accepted before the blanket drop)
+    for (( i=${#rules[@]}-1; i>=0; i-- )); do
+        local rule="${rules[$i]}"
+        if ! sudo iptables -C $rule &>/dev/null; then
+            sudo iptables -I $rule
+        fi
+    done
+}
+
+echo -n "Ensuring firewall rules... "
+ensure_firewall
+echo "OK"
+
+# --- Step 4: Open the viewer ---
 echo "Opening display..."
 virt-viewer "$VM_NAME" &
 
-# --- Step 4: Wait for SSH to come up ---
+# --- Step 5: Wait for SSH to come up ---
 echo -n "Waiting for SSH..."
 for i in $(seq 1 30); do
     if ssh -o ConnectTimeout=2 -o BatchMode=yes "${VM_USER}@${VM_IP}" 'true' 2>/dev/null; then

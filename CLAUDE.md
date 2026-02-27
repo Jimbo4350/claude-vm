@@ -27,7 +27,7 @@ All scripts are in the repo root. All run on the **host** unless noted otherwise
 | `fix-vm-network.sh` | Fixes Docker↔libvirt bridge conflict, configures VM static IP via SSH |
 | `qemu-hook.sh` | Libvirt hook — auto-attaches tap device to bridge on VM start. Install to `/etc/libvirt/hooks/qemu` |
 | `start-vm.sh` | **Day-to-day entry point.** Starts VM, fixes bridge, waits for graphics, opens viewer, checks SSH |
-| `test-vm-security.sh` | Runs 7 security checks (SSH isolation, no shared mounts, firewall rules) |
+| `test-vm-security.sh` | Runs 10 security checks (SSH isolation, no shared mounts, firewall rules) |
 | `backup-vm.sh` | Backs up VM disk image and XML config to a compressed tarball |
 | `vm.conf` | Shared config file sourced by all scripts (gitignored — copy from `vm.conf.example`) |
 
@@ -36,7 +36,8 @@ All scripts are in the repo root. All run on the **host** unless noted otherwise
 ```
 Host (Linux)
 ├── virbr0 bridge (192.168.122.1)
-│   └── iptables: DROP VM→Host SSH (port 22)
+│   ├── iptables INPUT: DROP all new VM→Host connections
+│   └── iptables FORWARD: DROP VM→LAN (RFC 1918)
 └── VM (Ubuntu 24.04, 192.168.122.100)
     ├── systemd-networkd (not NetworkManager)
     ├── Static IP via /etc/systemd/network/10-enp1s0.network
@@ -55,7 +56,7 @@ The core problem these scripts solve: **Docker's iptables rules interfere with l
 # SSH into the VM (VM_USER from vm.conf)
 ssh <vm-user>@192.168.122.100
 
-# Run security tests (all 7 should pass)
+# Run security tests (all 10 should pass)
 ./test-vm-security.sh
 
 # Fix networking if VM has no internet
